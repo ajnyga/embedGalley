@@ -125,15 +125,90 @@ class EmbedGalleyPlugin extends GenericPlugin {
 		$contents = Services::get('file')->fs->read($xmlGalley->getData('path'));
 		
 		$document = new DOMDocument;
-		$document->loadXML($contents, LIBXML_DTDLOAD | LIBXML_DTDVALID | LIBXML_NONET | LIBXML_NOENT);
+		$previous = libxml_use_internal_errors(true);
+		$loaded = $document->loadXML((string) $contents, LIBXML_NONET);
+		libxml_clear_errors();
+		libxml_use_internal_errors($previous);
+		if (!$loaded || !$document->documentElement) {
+			return '';
+		}
 	
 		// TODO: use $citation_style to select the correct citation style from plugin settings, for now hardcoded here
 		$citation_style = "APA"; 
 		$document = $this->_generateHTML($document, $citation_style);
+		if (!$document || !$document->documentElement) {
+			return '';
+		}
+
+		// The output goes straight into the article page, so remove anything executable
+		$this->_sanitizeHtml($document->documentElement);
 
 		$html = $document->saveHTML($document->documentElement);
 
 		return $html;
+	}
+
+	/** Elements that are never allowed in the generated HTML */
+	private const BLOCKED_ELEMENTS = [
+		'script', 'style', 'iframe', 'frame', 'frameset', 'object', 'embed', 'applet',
+		'base', 'link', 'meta', 'form', 'input', 'button', 'textarea', 'select',
+		'template', 'svg', 'foreignobject', 'annotation-xml', 'noscript',
+	];
+
+	/** MathML elements allowed inside <math> (the XSLT copies MathML through as-is) */
+	private const MATHML_ELEMENTS = [
+		'math', 'mi', 'mn', 'mo', 'ms', 'mtext', 'mspace', 'mrow', 'mfrac', 'msqrt', 'mroot',
+		'mstyle', 'merror', 'mpadded', 'mphantom', 'mfenced', 'menclose', 'msub', 'msup',
+		'msubsup', 'munder', 'mover', 'munderover', 'mmultiscripts', 'mprescripts', 'none',
+		'mtable', 'mlabeledtr', 'mtr', 'mtd', 'maligngroup', 'malignmark', 'mstack',
+		'mlongdiv', 'msgroup', 'msrow', 'mscarries', 'mscarry', 'msline', 'semantics', 'annotation',
+	];
+
+	/**
+	 * Remove executable content from the transformed galley HTML:
+	 * blocked elements, non-MathML elements inside <math>, on* event handlers,
+	 * javascript:/vbscript:/data: URLs and any links inside MathML.
+	 */
+	protected function _sanitizeHtml(\DOMElement $element, bool $inMath = false): void
+	{
+		$name = strtolower($element->localName);
+		$inMath = $inMath || $name === 'math';
+
+		$urlAttributes = ['href', 'src', 'action', 'formaction', 'background', 'poster', 'srcdoc', 'xlink:href'];
+		$remove = [];
+		foreach ($element->attributes as $attribute) {
+			$attrName = strtolower($attribute->nodeName);
+			$localName = strtolower($attribute->localName);
+			if (str_starts_with($localName, 'on')) {
+				$remove[] = $attribute;
+			} elseif (in_array($attrName, $urlAttributes, true) || in_array($localName, $urlAttributes, true)) {
+				$value = strtolower(preg_replace('/[\x00-\x20]+/', '', html_entity_decode((string) $attribute->value, ENT_QUOTES | ENT_HTML5)));
+				if ($inMath || $localName === 'srcdoc' || preg_match('/^(javascript|vbscript|data):/', $value)) {
+					$remove[] = $attribute;
+				}
+			}
+		}
+		foreach ($remove as $attribute) {
+			$element->removeAttributeNode($attribute);
+		}
+
+		// Copy the child list first: removing nodes while iterating a live list skips nodes
+		$children = [];
+		foreach ($element->childNodes as $child) {
+			$children[] = $child;
+		}
+		foreach ($children as $child) {
+			if ($child instanceof \DOMElement) {
+				$childName = strtolower($child->localName);
+				if (in_array($childName, self::BLOCKED_ELEMENTS, true) || ($inMath && !in_array($childName, self::MATHML_ELEMENTS, true))) {
+					$element->removeChild($child);
+					continue;
+				}
+				$this->_sanitizeHtml($child, $inMath);
+			} elseif ($child instanceof \DOMProcessingInstruction || $child instanceof \DOMComment) {
+				$element->removeChild($child);
+			}
+		}
 	}
 
 	/**
